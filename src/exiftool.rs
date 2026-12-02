@@ -1,7 +1,6 @@
 //! Finding and running ExifTool, including long-running sessions (`-stay_open`) that
 //! process many photos without starting Perl again for each one.
 
-#![allow(dead_code)] // TEMP: wired into the app in Task 6, then removed
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};

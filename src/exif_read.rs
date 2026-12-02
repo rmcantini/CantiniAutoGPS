@@ -1,7 +1,6 @@
 //! Reads capture time, time zone and existing GPS straight from the photo file, without
 //! starting ExifTool. Only the start of large raw files is read.
 
-#![allow(dead_code)] // TEMP: wired into the app in Task 6, then removed
 
 use crate::tagger::{parse_exif_datetime, parse_offset, PhotoInfo};
 use exif::{Context, Exif, In, Tag, Value};

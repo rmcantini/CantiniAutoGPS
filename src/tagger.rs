@@ -156,7 +156,6 @@ fn first_line(s: &str) -> String {
 }
 
 /// Photo files from `incoming` that are not in `known`, each once, in order.
-#[allow(dead_code)] // TEMP: used by the UI in Task 6
 pub fn new_paths(known: &HashSet<PathBuf>, incoming: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     incoming

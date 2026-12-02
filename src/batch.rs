@@ -1,7 +1,6 @@
 //! Runs scans and tagging across several threads: native reads on up to
 //! [`read_workers`] threads, ExifTool work on up to [`tool_workers`] long-running sessions.
 
-#![allow(dead_code)] // TEMP: wired into the app in Task 6, then removed
 
 use crate::exif_read::read_native;
 use crate::exiftool::{ExifTool, Reply, Session};

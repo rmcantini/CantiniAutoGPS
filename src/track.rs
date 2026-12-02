@@ -1,6 +1,5 @@
 //! GPS tracks: reading GPX files and finding where you were at a given moment.
 
-#![allow(dead_code)] // TEMP: wired into the app in Task 6, then removed
 
 use std::path::Path;
 
