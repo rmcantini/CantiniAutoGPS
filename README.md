@@ -49,7 +49,7 @@
   <tr>
     <td valign="top">
       <h4>✅ Check before you tag</h4>
-      See <em>"37 of 40 photos fall within the track"</em> and both time spans, so a wrong time zone is obvious before anything is written.
+      See <em>"731 exact · 239 approximate · 30 no match"</em> and both time spans, so a wrong time zone is obvious before anything is written.
     </td>
     <td valign="top">
       <h4>🕒 Time zone and clock</h4>
@@ -62,12 +62,12 @@
   </tr>
   <tr>
     <td valign="top">
-      <h4>📋 Clear results</h4>
-      Every photo shows whether it was tagged, skipped, or had no matching point, with a summary at the end.
+      <h4>📍 Snap to the closest point</h4>
+      A photo taken during a gap in the track, or just before or after it, gets the nearest track point (within a limit you set) and is marked <em>Approximate</em> so you can check it.
     </td>
     <td valign="top">
-      <h4>⏱️ Progress and Cancel</h4>
-      Watch it work through a big batch, and stop whenever you like.
+      <h4>⚡ Built for big batches</h4>
+      Thousands of RAW files at once: photos are read and tagged in parallel, with progress, time left, Cancel, and a list you can filter by result.
     </td>
     <td valign="top">
       <h4>🌗 Light and dark</h4>
@@ -88,7 +88,7 @@ flowchart LR
     M --> R["📍 <b>Location written</b><br/>into each photo"]
 ```
 
-For each photo, CantiniAutoGPS runs [ExifTool](https://exiftool.org) with your GPX track and the camera time zone, and ExifTool writes the matching GPS coordinates into the file. The app reads capture times first so it can show you the coverage check, then tags photos one at a time so it can show progress and let you cancel.
+CantiniAutoGPS reads each photo's capture time straight from the file (asking [ExifTool](https://exiftool.org) only for formats it can't read itself), reads your GPX tracks once, and works out every photo's position: blended between track points up to 5 minutes apart, otherwise the nearest point within your snap limit. It then writes the coordinates with several ExifTool processes kept running side by side, so a thousand photos don't mean a thousand ExifTool start-ups.
 
 <br>
 
@@ -99,7 +99,7 @@ For each photo, CantiniAutoGPS runs [ExifTool](https://exiftool.org) with your G
     <td align="center" valign="top" width="20%"><h3>①</h3><b>Add photos</b><br><sub>Drag in photos or folders, or click <em>Add Photos…</em></sub></td>
     <td align="center" valign="top" width="20%"><h3>②</h3><b>Add a track</b><br><sub>Drop your <code>.gpx</code> file(s), or click <em>Add GPX…</em></sub></td>
     <td align="center" valign="top" width="20%"><h3>③</h3><b>Check the time</b><br><sub>Confirm the camera time zone under <em>Time and options</em></sub></td>
-    <td align="center" valign="top" width="20%"><h3>④</h3><b>Look at coverage</b><br><sub>Aim for <em>"all photos fall within the track"</em></sub></td>
+    <td align="center" valign="top" width="20%"><h3>④</h3><b>Look at coverage</b><br><sub>Aim for every photo <em>exact</em>; check any <em>approximate</em> ones</sub></td>
     <td align="center" valign="top" width="20%"><h3>⑤</h3><b>Tag Photos</b><br><sub>Click once. <em>Details</em> at the bottom has the full log</sub></td>
   </tr>
 </table>
@@ -208,7 +208,7 @@ Would rather not trust a binary? [Build it yourself](#-build-from-source).
 > **Camera clock off?** Use *Clock correction*. If the camera clock ran behind, enter a positive number of seconds; if it ran ahead, enter a negative one.
 
 > [!NOTE]
-> **Track points far apart?** Locations are interpolated between track points, but only when the points are close enough in time. Otherwise the nearest point is used.
+> **Gaps in the track?** Between track points up to 5 minutes apart the location is blended. Across longer gaps, and before or after the track, the photo gets the nearest track point if it is within *Snap to closest point* (2 h by default; 0 turns it off) and is marked *Approximate*. Use the *Approximate* filter to review them.
 
 > [!WARNING]
 > **Photos are modified in place.** Keep *Keep a backup copy of each photo* ticked unless you have your own backups. Re-running on a photo that already has a backup keeps the first backup, so the `_original` file is always your untouched photo. Delete the `_original` files once you are happy with the result.
@@ -258,7 +258,7 @@ CantiniAutoGPS is released under the **[MIT License](LICENSE)**. It bundles and 
 | Component | License | Details |
 |---|---|---|
 | **[ExifTool](https://exiftool.org)** by Phil Harvey, bundled unmodified | Same terms as Perl (Artistic License or GPL), redistributed under the Artistic License | [`vendor/exiftool/LICENSE-Artistic.txt`](vendor/exiftool/LICENSE-Artistic.txt) |
-| **Rust crates** (egui/eframe, rfd, image and their dependencies) | MIT, Apache-2.0, BSD, Zlib, Unicode and similar permissive licenses | [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md), also included inside the app bundle |
+| **Rust crates** (egui/eframe, rfd, image, kamadak-exif and their dependencies) | MIT, Apache-2.0, BSD, Zlib, Unicode and similar permissive licenses | [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md), also included inside the app bundle |
 | **Fonts** | The interface uses your system font at runtime (San Francisco on macOS, Segoe UI on Windows), which is not redistributed. egui's embedded fonts are the fallback | Licenses in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) |
 
 <br>
