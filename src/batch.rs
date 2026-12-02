@@ -233,6 +233,8 @@ mod tests {
         }
     }
 
+    // Windows doesn't allow line breaks in file names, so there is no such file to create.
+    #[cfg(unix)]
     #[test]
     fn newline_in_path_fails_alone_and_touches_nothing_else() {
         let paths = photos();
