@@ -1,7 +1,10 @@
 // Release builds on Windows are GUI programs: no console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod exiftool;
 mod tagger;
+#[cfg(test)]
+mod testutil;
 mod track;
 
 use eframe::egui::{self, Color32, RichText};
@@ -11,7 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use tagger::{ExifTool, Options, Outcome, PhotoInfo};
+use exiftool::ExifTool;
+use tagger::{Options, Outcome, PhotoInfo};
 
 const ROW_HEIGHT: f32 = 24.0;
 
@@ -32,7 +36,7 @@ fn main() -> eframe::Result<()> {
     prefer_x11_for_drag_and_drop(); // must run before the window system is initialised
 
     if std::env::args().any(|a| a == "--check-exiftool") {
-        match tagger::find_exiftool() {
+        match exiftool::find_exiftool() {
             Some(t) => println!("{}", t.describe()),
             None => println!("ExifTool not found"),
         }
@@ -201,7 +205,7 @@ impl GeoTagApp {
             timezones.push(tz.clone());
         }
         let (tx, rx) = channel();
-        let exiftool = tagger::find_exiftool();
+        let exiftool = exiftool::find_exiftool();
         Self {
             log: match &exiftool {
                 Some(t) => format!("Using {}\n", t.describe()),

@@ -1,8 +1,9 @@
-//! Everything that talks to ExifTool or interprets its output. No UI code lives here.
+//! Tagging rules: which photos to tag, what to write, and how to read ExifTool's answers.
+//! No UI code lives here.
 
+use crate::exiftool::ExifTool;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 pub const PHOTO_EXTS: &[&str] = &[
     "dng", "jpg", "jpeg", "tif", "tiff", "heic", "cr2", "cr3", "arw", "nef", "orf", "raf", "rw2",
@@ -38,137 +39,6 @@ pub fn expand_dirs(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         }
     }
     out
-}
-
-/// A way of launching ExifTool: either an installed binary, or the copy bundled with the app,
-/// which is a Perl script run by the system Perl.
-#[derive(Clone, Debug)]
-pub struct ExifTool {
-    program: PathBuf,
-    script: Option<PathBuf>,
-}
-
-impl ExifTool {
-    pub fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.program);
-        if let Some(script) = &self.script {
-            cmd.arg(script);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: don't flash a console
-        }
-        cmd
-    }
-
-    /// Runs ExifTool with `args` and waits for it to finish.
-    ///
-    /// On Windows the arguments go through a UTF-8 argfile (`-@`), which is ExifTool's
-    /// recommended way to pass non-ASCII file names there. It also avoids the command-line
-    /// length limit when many photos are given at once.
-    pub fn run(&self, args: &[OsString]) -> std::io::Result<Output> {
-        #[cfg(windows)]
-        {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let file = std::env::temp_dir().join(format!(
-                "cantini-args-{}-{}.txt",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::write(&file, argfile_contents(args))?;
-            let out = self
-                .command()
-                .args(["-charset", "filename=utf8", "-@"])
-                .arg(&file)
-                .output();
-            let _ = std::fs::remove_file(&file);
-            out
-        }
-        #[cfg(not(windows))]
-        {
-            self.command().args(args).output()
-        }
-    }
-
-    pub fn describe(&self) -> String {
-        match &self.script {
-            Some(script) => format!("bundled ExifTool ({})", script.display()),
-            None => format!("ExifTool at {}", self.program.display()),
-        }
-    }
-
-    fn works(&self) -> bool {
-        self.command()
-            .arg("-ver")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-}
-
-/// One argument per line, as `-@` expects.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn argfile_contents(args: &[OsString]) -> String {
-    let mut out = String::new();
-    for a in args {
-        out.push_str(&a.to_string_lossy());
-        out.push('\n');
-    }
-    out
-}
-
-/// Folder holding the bundled `exiftool` script and its `lib/`.
-fn bundled_script() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    [
-        exe_dir.join("../Resources/vendor/exiftool"), // inside a macOS .app (cargo-bundle layout)
-        exe_dir.join("../Resources/exiftool"),
-        exe_dir.join("exiftool"),              // next to the binary
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/exiftool"), // development builds
-    ]
-    .into_iter()
-    .map(|dir| dir.join("exiftool"))
-    .find(|script| script.is_file())
-}
-
-/// Prefers the bundled ExifTool so behaviour doesn't depend on what the user has installed,
-/// and falls back to an installed one.
-pub fn find_exiftool() -> Option<ExifTool> {
-    // Windows build: exiftool.exe (with its exiftool_files folder) sits next to our own exe.
-    if cfg!(windows) {
-        if let Some(exe) = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("exiftool.exe")))
-            .filter(|p| p.is_file())
-        {
-            let tool = ExifTool { program: exe, script: None };
-            if tool.works() {
-                return Some(tool);
-            }
-        }
-    }
-    if let Some(script) = bundled_script() {
-        for perl in ["/usr/bin/perl", "perl"] {
-            let tool = ExifTool { program: perl.into(), script: Some(script.clone()) };
-            if tool.works() {
-                return Some(tool);
-            }
-        }
-    }
-    let installed = [
-        "/opt/homebrew/bin/exiftool",
-        "/usr/local/bin/exiftool",
-        "/usr/bin/exiftool",
-        r"C:\Windows\exiftool.exe",
-        r"C:\Program Files\exiftool\exiftool.exe",
-        if cfg!(windows) { "exiftool.exe" } else { "exiftool" },
-    ];
-    installed
-        .into_iter()
-        .map(|p| ExifTool { program: p.into(), script: None })
-        .find(ExifTool::works)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -376,20 +246,6 @@ mod tests {
         let t = parse_exif_datetime("2024:02:29 23:59:00").unwrap();
         assert_eq!(format_epoch(t), "2024-02-29 23:59");
         assert_eq!(parse_exif_datetime("1970:01:01 00:00:00"), Some(0));
-    }
-
-    #[test]
-    fn argfile_has_one_argument_per_line() {
-        let args: Vec<OsString> = vec!["-if".into(), "not $GPSLatitude".into(), "São Paulo/foto.dng".into()];
-        assert_eq!(argfile_contents(&args), "-if\nnot $GPSLatitude\nSão Paulo/foto.dng\n");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bundled_exiftool_is_found_and_runs() {
-        let script = bundled_script().expect("vendor/exiftool/exiftool should exist");
-        let tool = ExifTool { program: "/usr/bin/perl".into(), script: Some(script) };
-        assert!(tool.works());
     }
 
     #[test]
