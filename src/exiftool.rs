@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::Receiver;
 
 /// A way of launching ExifTool: either an installed binary, or the copy bundled with the app,
@@ -31,36 +31,6 @@ impl ExifTool {
         cmd
     }
 
-    /// Runs ExifTool with `args` and waits for it to finish.
-    ///
-    /// On Windows the arguments go through a UTF-8 argfile (`-@`), which is ExifTool's
-    /// recommended way to pass non-ASCII file names there. It also avoids the command-line
-    /// length limit when many photos are given at once.
-    pub fn run(&self, args: &[OsString]) -> std::io::Result<Output> {
-        #[cfg(windows)]
-        {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let file = std::env::temp_dir().join(format!(
-                "cantini-args-{}-{}.txt",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::write(&file, argfile_contents(args))?;
-            let out = self
-                .command()
-                .args(["-charset", "filename=utf8", "-@"])
-                .arg(&file)
-                .output();
-            let _ = std::fs::remove_file(&file);
-            out
-        }
-        #[cfg(not(windows))]
-        {
-            self.command().args(args).output()
-        }
-    }
-
     pub fn describe(&self) -> String {
         match &self.script {
             Some(script) => format!("bundled ExifTool ({})", script.display()),
@@ -75,17 +45,6 @@ impl ExifTool {
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
-}
-
-/// One argument per line, as `-@` expects.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn argfile_contents(args: &[OsString]) -> String {
-    let mut out = String::new();
-    for a in args {
-        out.push_str(&a.to_string_lossy());
-        out.push('\n');
-    }
-    out
 }
 
 /// Folder holding the bundled `exiftool` script and its `lib/`.
@@ -296,12 +255,6 @@ mod tests {
         let r = s.exec(&args).unwrap();
         assert!(r.stderr.contains("File not found"), "{r:?}");
         assert!(s.exec(&os(&["-ver"])).unwrap().stdout.trim().parse::<f64>().is_ok());
-    }
-
-    #[test]
-    fn argfile_has_one_argument_per_line() {
-        let args: Vec<OsString> = vec!["-if".into(), "not $GPSLatitude".into(), "São Paulo/foto.dng".into()];
-        assert_eq!(argfile_contents(&args), "-if\nnot $GPSLatitude\nSão Paulo/foto.dng\n");
     }
 
     #[cfg(unix)]

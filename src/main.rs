@@ -156,7 +156,7 @@ fn section<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) ->
 
 enum Msg {
     Scanned(Vec<PhotoInfo>),
-    Tagged(PathBuf, Outcome),
+    Tagged(usize, Outcome),
     Finished { cancelled: bool },
 }
 
@@ -181,6 +181,7 @@ struct GeoTagApp {
     drift_secs: i64,
     keep_backup: bool,
     replace_gps: bool,
+    snap_secs: i64,
     last_dir: Option<PathBuf>,
 
     log: String,
@@ -222,6 +223,7 @@ impl GeoTagApp {
             drift_secs: 0,
             keep_backup: get("keep_backup").map(|v| v != "false").unwrap_or(true),
             replace_gps: get("replace_gps").map(|v| v == "true").unwrap_or(false),
+            snap_secs: get("snap_secs").and_then(|v| v.parse().ok()).unwrap_or(7200),
             last_dir: get("last_dir").map(PathBuf::from).filter(|p| p.is_dir()),
             scanning: 0,
             running: false,
@@ -258,7 +260,20 @@ impl GeoTagApp {
         self.summary = None;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            let _ = tx.send(Msg::Scanned(tagger::scan(&exiftool, &photos)));
+            // TEMP (Task 6 replaces this with batch::scan): sequential read with fallback.
+            let infos = photos
+                .iter()
+                .map(|p| {
+                    exif_read::read_native(p).unwrap_or_else(|| {
+                        let args = ["-T", "-f", "-DateTimeOriginal", "-OffsetTimeOriginal", "-GPSLatitude"];
+                        let mut args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+                        args.push(p.into());
+                        let out = exiftool.session().and_then(|mut s| s.exec(&args)).unwrap_or_default();
+                        tagger::parse_scan_output(std::slice::from_ref(p), &out.stdout).remove(0)
+                    })
+                })
+                .collect();
+            let _ = tx.send(Msg::Scanned(infos));
             ctx.request_repaint();
         });
     }
@@ -284,13 +299,13 @@ impl GeoTagApp {
                         .extend(infos.into_iter().map(|info| PhotoRow { info, outcome: None }));
                     self.photos.sort_by(|a, b| a.info.path.cmp(&b.info.path));
                 }
-                Msg::Tagged(path, outcome) => {
+                Msg::Tagged(index, outcome) => {
                     self.progress.0 += 1;
-                    if let Outcome::Failed(m) | Outcome::NoMatch(m) = &outcome {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        self.log.push_str(&format!("{name}: {m}\n"));
-                    }
-                    if let Some(row) = self.photos.iter_mut().find(|r| r.info.path == path) {
+                    if let Some(row) = self.photos.get_mut(index) {
+                        if let Outcome::Failed(m) | Outcome::NoMatch(m) = &outcome {
+                            let name = row.info.path.file_name().unwrap_or_default().to_string_lossy();
+                            self.log.push_str(&format!("{name}: {m}\n"));
+                        }
                         row.outcome = Some(outcome);
                     }
                 }
@@ -300,9 +315,10 @@ impl GeoTagApp {
                         self.photos.iter().filter(|r| r.outcome.as_ref().is_some_and(f)).count()
                     };
                     let s = format!(
-                        "{}Tagged {} · Already had GPS {} · No matching track point {} · Failed {}",
+                        "{}Tagged {} · Approximate {} · Already had GPS {} · No matching track point {} · Failed {}",
                         if cancelled { "Cancelled. " } else { "" },
                         count(|o| *o == Outcome::Tagged),
+                        count(|o| matches!(o, Outcome::Approximate { .. })),
                         count(|o| *o == Outcome::AlreadyHasGps),
                         count(|o| matches!(o, Outcome::NoMatch(_))),
                         count(|o| matches!(o, Outcome::Failed(_))),
@@ -320,17 +336,20 @@ impl GeoTagApp {
             drift_secs: self.drift_secs,
             keep_backup: self.keep_backup,
             replace_existing_gps: self.replace_gps,
+            snap_secs: self.snap_secs,
         }
     }
 
     fn start(&mut self, ctx: &egui::Context) {
         let Some(exiftool) = self.exiftool.clone() else { return };
         let opts = self.options();
-        let gpx: Vec<PathBuf> = self.tracks.iter().map(|t| t.path.clone()).collect();
-        let photos: Vec<PathBuf> = self.photos.iter().map(|r| r.info.path.clone()).collect();
+        let track = track::Track::merge(&self.tracks.iter().map(|t| &t.track).collect::<Vec<_>>());
+        let infos: Vec<PhotoInfo> = self.photos.iter().map(|r| r.info.clone()).collect();
+        let (jobs, settled) = tagger::plan(&infos, &track, &opts);
         for r in &mut self.photos {
             r.outcome = None;
         }
+        let photos = infos;
         self.running = true;
         self.summary = None;
         self.progress = (0, photos.len());
@@ -339,14 +358,26 @@ impl GeoTagApp {
 
         let (tx, ctx, cancel) = (self.tx.clone(), ctx.clone(), self.cancel.clone());
         thread::spawn(move || {
+            // TEMP (Task 6 replaces this with batch::tag): one session, one photo at a time.
             let mut cancelled = false;
-            for photo in photos {
+            for (index, outcome) in settled {
+                let _ = tx.send(Msg::Tagged(index, outcome));
+            }
+            let mut session = exiftool.session();
+            for job in jobs {
                 if cancel.load(Ordering::Relaxed) {
                     cancelled = true;
                     break;
                 }
-                let outcome = tagger::tag_one(&exiftool, &gpx, &opts, &photo);
-                let _ = tx.send(Msg::Tagged(photo, outcome));
+                let reply = match session.as_mut() {
+                    Ok(s) => s.exec(&tagger::write_args(&job, &opts)),
+                    Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+                };
+                let outcome = match reply {
+                    Ok(r) => tagger::write_outcome(&r.stdout, &r.stderr, &job),
+                    Err(e) => Outcome::Failed(format!("Could not run ExifTool: {e}")),
+                };
+                let _ = tx.send(Msg::Tagged(job.index, outcome));
                 ctx.request_repaint();
             }
             let _ = tx.send(Msg::Finished { cancelled });
@@ -410,6 +441,7 @@ impl eframe::App for GeoTagApp {
         storage.set_string("tz", self.tz.clone());
         storage.set_string("keep_backup", self.keep_backup.to_string());
         storage.set_string("replace_gps", self.replace_gps.to_string());
+        storage.set_string("snap_secs", self.snap_secs.to_string());
         if let Some(d) = &self.last_dir {
             storage.set_string("last_dir", d.to_string_lossy().into_owned());
         }
@@ -733,6 +765,12 @@ fn status_label(ui: &mut egui::Ui, row: &PhotoRow) {
     let red = if dark { Color32::from_rgb(255, 69, 58) } else { Color32::from_rgb(215, 0, 21) };
     let (text, color, tip): (&str, Option<Color32>, String) = match &row.outcome {
         Some(Outcome::Tagged) => ("✓ Tagged", Some(green), String::new()),
+        Some(Outcome::Approximate { off_secs }) => (
+            "≈ Approximate",
+            Some(orange),
+            format!("Nearest track point is {} away", tagger::human_duration(*off_secs)),
+        ),
+        Some(Outcome::NoCaptureTime) => ("No capture time", Some(orange), String::new()),
         Some(Outcome::AlreadyHasGps) => ("Already has GPS", None, "Left unchanged".into()),
         Some(Outcome::NoMatch(m)) => ("⚠ No matching track point", Some(orange), m.clone()),
         Some(Outcome::Failed(m)) => ("⚠ Failed", Some(red), m.clone()),
