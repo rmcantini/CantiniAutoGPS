@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod tagger;
+mod track;
 
 use eframe::egui::{self, Color32, RichText};
 use rfd::FileDialog;
@@ -161,7 +162,7 @@ struct PhotoRow {
 
 struct GpxEntry {
     path: PathBuf,
-    range: Option<(i64, i64)>,
+    track: track::Track,
 }
 
 struct GeoTagApp {
@@ -232,11 +233,11 @@ impl GeoTagApp {
         let (gpx, rest): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| tagger::is_gpx(p));
         for g in gpx {
             if !self.tracks.iter().any(|t| t.path == g) {
-                let range = tagger::gpx_range(&g);
-                if range.is_none() {
+                let track = track::load_gpx(&g).unwrap_or_default();
+                if track.len() == 0 {
                     self.log.push_str(&format!("No timestamps found in {}\n", g.display()));
                 }
-                self.tracks.push(GpxEntry { path: g, range });
+                self.tracks.push(GpxEntry { path: g, track });
             }
         }
         let photos: Vec<PathBuf> = rest
@@ -371,7 +372,7 @@ impl GeoTagApp {
     /// How many photos (after time zone and clock correction) fall inside any loaded track.
     fn coverage(&self) -> Option<Coverage> {
         let offset = tagger::parse_offset(&self.tz)?;
-        let ranges: Vec<(i64, i64)> = self.tracks.iter().filter_map(|t| t.range).collect();
+        let ranges: Vec<(i64, i64)> = self.tracks.iter().filter_map(|t| t.track.range()).collect();
         let times: Vec<i64> = self.photos.iter().filter_map(|r| r.info.local_time).collect();
         if times.is_empty() || ranges.is_empty() {
             return None;
@@ -603,7 +604,7 @@ impl GeoTagApp {
                             if ui.small_button("✕").on_hover_text("Remove from list").clicked() {
                                 remove_track = Some(i);
                             }
-                            ui.label(secondary(match t.range {
+                            ui.label(secondary(match t.track.range() {
                                 Some((lo, hi)) => format!(
                                     "{} – {} UTC",
                                     tagger::format_epoch(lo),

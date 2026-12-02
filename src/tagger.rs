@@ -342,29 +342,6 @@ pub fn parse_iso_datetime(s: &str) -> Option<i64> {
     Some(base - off)
 }
 
-/// First and last `<time>` value in a GPX file (UTC epoch seconds).
-pub fn gpx_range(path: &Path) -> Option<(i64, i64)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    gpx_range_from_text(&text)
-}
-
-pub fn gpx_range_from_text(text: &str) -> Option<(i64, i64)> {
-    let mut range: Option<(i64, i64)> = None;
-    let mut rest = text;
-    while let Some(i) = rest.find("<time>") {
-        rest = &rest[i + 6..];
-        let end = rest.find("</time>")?;
-        if let Some(t) = parse_iso_datetime(&rest[..end]) {
-            range = Some(match range {
-                Some((lo, hi)) => (lo.min(t), hi.max(t)),
-                None => (t, t),
-            });
-        }
-        rest = &rest[end..];
-    }
-    range
-}
-
 pub fn format_epoch(t: i64) -> String {
     let days = t.div_euclid(86400);
     let secs = t.rem_euclid(86400);
@@ -420,15 +397,6 @@ mod tests {
         assert_eq!(parse_offset("-03:00"), Some(-10800));
         assert_eq!(parse_offset("+05:30"), Some(19800));
         assert_eq!(parse_offset("UTC"), None);
-    }
-
-    #[test]
-    fn gpx_range_finds_min_and_max() {
-        let gpx = "<trkpt><time>2024-05-01T10:00:00Z</time></trkpt>\
-                   <trkpt><time>2024-05-01T12:00:00Z</time></trkpt>\
-                   <trkpt><time>2024-05-01T11:00:00Z</time></trkpt>";
-        let (lo, hi) = gpx_range_from_text(gpx).unwrap();
-        assert_eq!(hi - lo, 7200);
     }
 
     #[test]
