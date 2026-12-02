@@ -14,7 +14,8 @@ pub const PREFIX_BYTES: usize = 1 << 20;
 pub const JPEG_PREFIX_BYTES: usize = 256 << 10;
 
 /// `None` means "couldn't tell": the caller asks ExifTool instead.
-/// Returns `Some` only when `DateTimeOriginal` was found.
+/// Returns `Some` only when `DateTimeOriginal` was found. `has_gps` means real coordinates;
+/// an empty GPS block (only `GPSVersionID`, as many cameras write without a fix) is not one.
 pub fn read_native(path: &Path) -> Option<PhotoInfo> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let mut reader = exif::Reader::new();
@@ -37,7 +38,11 @@ pub fn read_native(path: &Path) -> Option<PhotoInfo> {
     };
     let local_time = ascii(&exif, Tag::DateTimeOriginal).and_then(|s| parse_exif_datetime(&s))?;
     let offset = ascii(&exif, Tag::OffsetTimeOriginal).filter(|o| parse_offset(o).is_some());
-    let has_gps = gps_pointer || exif.fields().any(|f| f.tag.context() == Context::Gps);
+    let gps_fields = exif.fields().any(|f| f.tag.context() == Context::Gps);
+    if gps_pointer && !gps_fields {
+        return None; // a GPS block we couldn't read: let ExifTool decide
+    }
+    let has_gps = [Tag::GPSLatitude, Tag::GPSLongitude].iter().any(|&t| exif.get_field(t, In::PRIMARY).is_some());
     Some(PhotoInfo { path: path.to_path_buf(), local_time: Some(local_time), offset, has_gps })
 }
 
@@ -63,8 +68,8 @@ fn ascii(exif: &Exif, tag: Tag) -> Option<String> {
     }
 }
 
-/// Whether IFD0 links to a GPS block. The EXIF library drops pointer entries while parsing
-/// and the block itself may lie past the part we read, so a link alone counts as "has GPS".
+/// Whether IFD0 links to a GPS block. The EXIF library drops pointer entries while parsing,
+/// and the block itself may lie past the part we read; then ExifTool has to look.
 fn ifd0_has_gps_pointer(buf: &[u8]) -> bool {
     let le = match buf.get(..2) {
         Some(b"II") => true,
@@ -85,7 +90,7 @@ fn ifd0_has_gps_pointer(buf: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tagger::parse_exif_datetime;
     use crate::testutil::{tempdir, tiny_tiff, tool};
@@ -137,8 +142,8 @@ mod tests {
         assert!(read_native(&renamed).is_none());
     }
 
-    #[test]
-    fn gps_pointer_beyond_prefix_counts_as_has_gps() {
+    /// Hand-built TIFF with its GPS block 2 MiB in, past the part we read.
+    pub(crate) fn far_gps_file() -> PathBuf {
         // Hand-built little-endian TIFF: IFD0 links to an Exif block right after it (with the
         // capture time) and to a GPS block 2 MiB into the file, past the part we read.
         let gps_at: u32 = 2 << 20;
@@ -158,14 +163,29 @@ mod tests {
         b.extend(le32(0));
         b.extend(b"2024:05:01 12:30:00\0"); // at 56
         b.resize(gps_at as usize, 0);
-        b.extend(le16(1)); // GPS IFD
+        b.extend(le16(2)); // GPS IFD
         b.extend(entry(1, 2, 2, *b"N\0\0\0")); // GPSLatitudeRef
+        b.extend(entry(2, 5, 3, le32(gps_at + 2 + 2 * 12 + 4))); // GPSLatitude
         b.extend(le32(0));
+        for (n, d) in [(10u32, 1u32), (0, 1), (0, 1)] {
+            b.extend(le32(n));
+            b.extend(le32(d));
+        }
         let p = tempdir().join("far_gps.dng");
         std::fs::write(&p, b).unwrap();
-
-        let info = read_native(&p).expect("capture time is inside the prefix");
-        assert_eq!(info.local_time, parse_exif_datetime("2024:05:01 12:30:00"));
-        assert!(info.has_gps);
+        p
     }
+
+    #[test]
+    fn gps_block_out_of_reach_falls_back() {
+        // IFD0 links to GPS, but we can't see what's in it: let ExifTool decide.
+        assert!(read_native(&far_gps_file()).is_none());
+    }
+
+    #[test]
+    fn empty_gps_block_is_not_a_location() {
+        let p = tagged("a.tif", &[TIME, "-GPSVersionID=2.3.0.0"]);
+        assert!(!read_native(&p).unwrap().has_gps);
+    }
+
 }

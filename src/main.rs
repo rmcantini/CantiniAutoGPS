@@ -165,7 +165,7 @@ const LOG_CAP: usize = 500;
 
 enum Msg {
     /// Folders expanded and GPX files read (off the UI thread).
-    Added { tracks: Vec<GpxEntry>, photos: Vec<PathBuf>, log: Vec<String> },
+    Added { tracks: Vec<GpxEntry>, photos: Vec<PathBuf>, log: Vec<String>, cancel: Arc<AtomicBool> },
     Scanned(PhotoInfo),
     ScanDone,
     Result(usize, Outcome),
@@ -295,6 +295,41 @@ impl Log {
     }
 }
 
+impl PhotoRow {
+    /// Records a tagging result; a photo that now has a location counts as having GPS, so a
+    /// second run with "Replace" off leaves it alone.
+    fn apply(&mut self, outcome: Outcome) {
+        if matches!(outcome, Outcome::Tagged | Outcome::Approximate { .. }) {
+            self.info.has_gps = true;
+        }
+        self.outcome = Some(outcome);
+    }
+}
+
+/// One cancel flag per add request: Cancel stops every read in progress, and a later add
+/// gets a fresh flag even if an earlier read hasn't finished yet.
+#[derive(Default)]
+struct ScanCancels {
+    flags: Vec<Arc<AtomicBool>>,
+}
+
+impl ScanCancels {
+    fn new_flag(&mut self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.flags.push(flag.clone());
+        flag
+    }
+
+    fn cancel_all(&self) {
+        self.flags.iter().for_each(|f| f.store(true, Ordering::Relaxed));
+    }
+
+    /// Forgets finished requests once nothing is being read.
+    fn clear(&mut self) {
+        self.flags.clear();
+    }
+}
+
 /// What the current settings predict for the loaded photos.
 struct Coverage {
     exact: usize,
@@ -331,7 +366,7 @@ struct GeoTagApp {
     /// Set after a run; `true` if it was cancelled.
     summary: Option<bool>,
     cancel: Arc<AtomicBool>,
-    scan_cancel: Arc<AtomicBool>,
+    scan_cancels: ScanCancels,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 
@@ -383,7 +418,7 @@ impl GeoTagApp {
             progress: None,
             summary: None,
             cancel: Arc::new(AtomicBool::new(false)),
-            scan_cancel: Arc::new(AtomicBool::new(false)),
+            scan_cancels: ScanCancels::default(),
             tx,
             rx,
             filter: Filter::All,
@@ -398,9 +433,7 @@ impl GeoTagApp {
     /// Expands folders and reads GPX files on a background thread; photos are then read
     /// in parallel by `batch::scan`.
     fn add_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
-        if self.scanning == 0 {
-            self.scan_cancel = Arc::new(AtomicBool::new(false));
-        }
+        let cancel = self.scan_cancels.new_flag();
         self.scanning += 1;
         self.summary = None;
         let loaded: Vec<PathBuf> = self.tracks.iter().map(|t| t.path.clone()).collect();
@@ -417,18 +450,18 @@ impl GeoTagApp {
                 }
             }
             let photos = rest.into_iter().filter(|p| tagger::is_photo(p)).collect();
-            let _ = tx.send(Msg::Added { tracks, photos, log });
+            let _ = tx.send(Msg::Added { tracks, photos, log, cancel });
             ctx.request_repaint();
         });
     }
 
-    fn start_scan(&mut self, ctx: &egui::Context, photos: Vec<PathBuf>) {
+    fn start_scan(&mut self, ctx: &egui::Context, photos: Vec<PathBuf>, cancel: Arc<AtomicBool>) {
         match &mut self.progress {
             Some(p) if p.phase == Phase::Reading => p.total += photos.len(),
             _ => self.progress = Some(Progress::new(Phase::Reading, photos.len())),
         }
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        let (tool, cancel) = (self.exiftool.clone(), self.scan_cancel.clone());
+        let tool = self.exiftool.clone();
         thread::spawn(move || {
             batch::scan(tool.as_ref(), &photos, &cancel, |info| {
                 let _ = tx.send(Msg::Scanned(info));
@@ -447,7 +480,7 @@ impl GeoTagApp {
     fn handle_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Added { tracks, photos, log } => {
+                Msg::Added { tracks, photos, log, cancel } => {
                     log.into_iter().for_each(|l| self.log.push(l));
                     if !tracks.is_empty() {
                         for t in tracks {
@@ -462,7 +495,7 @@ impl GeoTagApp {
                         self.scan_finished();
                     } else {
                         self.known.extend(photos.iter().cloned());
-                        self.start_scan(ctx, photos);
+                        self.start_scan(ctx, photos, cancel);
                     }
                 }
                 Msg::Scanned(info) => {
@@ -492,7 +525,7 @@ impl GeoTagApp {
                             let name = row.info.path.file_name().unwrap_or_default().to_string_lossy();
                             self.log.push(format!("{name}: {m}"));
                         }
-                        row.outcome = Some(outcome);
+                        row.apply(outcome);
                     }
                     self.version += 1;
                 }
@@ -509,6 +542,7 @@ impl GeoTagApp {
     fn scan_finished(&mut self) {
         self.scanning = self.scanning.saturating_sub(1);
         if self.scanning == 0 {
+            self.scan_cancels.clear();
             self.progress = None;
             self.photos.sort_by(|a, b| a.info.path.cmp(&b.info.path));
             // Photos skipped by a cancelled read can be added again.
@@ -688,7 +722,7 @@ impl eframe::App for GeoTagApp {
                                 if self.running {
                                     self.cancel.store(true, Ordering::Relaxed);
                                 } else {
-                                    self.scan_cancel.store(true, Ordering::Relaxed);
+                                    self.scan_cancels.cancel_all();
                                 }
                             }
                         } else {
@@ -1087,6 +1121,31 @@ mod tests {
         assert!(Filter::HasGps.matches(&untagged_with_gps));
         assert!(Filter::NoTime.matches(&row(Some(Outcome::NoCaptureTime))));
         assert!(Filter::NoTime.matches(&PhotoRow { info: PhotoInfo::default(), outcome: None }));
+    }
+
+    #[test]
+    fn tagged_rows_count_as_having_gps() {
+        for o in [Outcome::Tagged, Outcome::Approximate { off_secs: 5 }] {
+            let mut r = row(None);
+            r.apply(o.clone());
+            assert!(r.info.has_gps, "{o:?}");
+            assert_eq!(r.outcome, Some(o));
+        }
+        let mut r = row(None);
+        r.apply(Outcome::Failed("x".into()));
+        assert!(!r.info.has_gps);
+    }
+
+    #[test]
+    fn cancel_does_not_affect_later_adds() {
+        let mut c = ScanCancels::default();
+        let first = c.new_flag();
+        c.cancel_all();
+        let second = c.new_flag();
+        assert!(first.load(Ordering::Relaxed));
+        assert!(!second.load(Ordering::Relaxed));
+        c.cancel_all();
+        assert!(second.load(Ordering::Relaxed));
     }
 
     #[test]

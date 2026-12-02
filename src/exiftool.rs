@@ -146,7 +146,15 @@ impl ExifTool {
 
 impl Session {
     /// Runs one command and returns its output.
+    /// Arguments containing a line break are refused (`InvalidInput`): ExifTool reads one
+    /// argument per line, so the break would split it into two, e.g. a file and its folder.
     pub fn exec(&mut self, args: &[OsString]) -> std::io::Result<Reply> {
+        if args.iter().any(|a| a.to_string_lossy().contains(['\n', '\r'])) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "File name contains a line break",
+            ));
+        }
         self.count += 1;
         let marker = format!("{{ready{}}}", self.count);
         let mut cmd = String::new();
@@ -244,6 +252,14 @@ mod tests {
         let dir = tempdir().join("São Paulo");
         std::fs::create_dir_all(&dir).unwrap();
         write_and_read_back(&dir.join("foto 1.tif"));
+    }
+
+    #[test]
+    fn session_refuses_line_breaks() {
+        let mut s = tool().session().unwrap();
+        let err = s.exec(&["-s3".into(), "/tmp/a\nb.tif".into()]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(s.exec(&["-ver".into()]).unwrap().stdout.trim().parse::<f64>().is_ok());
     }
 
     #[test]

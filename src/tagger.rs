@@ -127,6 +127,12 @@ pub fn write_args(job: &TagJob, opts: &Options) -> Vec<OsString> {
     }
     args.push(format!("-GPSDateStamp={y:04}:{mo:02}:{d:02}"));
     args.push(format!("-GPSTimeStamp={h:02}:{mi:02}:{sec:02}"));
+    if !opts.replace_existing_gps {
+        // The scan already skipped these; checking again while writing also covers files
+        // tagged earlier in this session or changed since they were read.
+        args.push("-if".into());
+        args.push("not defined $GPS:GPSLatitude".into());
+    }
     if !opts.keep_backup {
         args.push("-overwrite_original".into());
     }
@@ -136,7 +142,11 @@ pub fn write_args(job: &TagJob, opts: &Options) -> Vec<OsString> {
 }
 
 pub fn write_outcome(stdout: &str, stderr: &str, job: &TagJob) -> Outcome {
-    if stdout.contains("1 image files updated") {
+    let summary = |text: &str| stdout.lines().any(|l| l.trim() == text);
+    if summary("1 files failed condition") {
+        return Outcome::AlreadyHasGps;
+    }
+    if summary("1 image files updated") {
         match job.approximate {
             Some(off_secs) => Outcome::Approximate { off_secs },
             None => Outcome::Tagged,
@@ -422,6 +432,27 @@ mod tests {
             write_outcome("    0 image files updated\n", "Error: x\n", &job_at(0, None)),
             Outcome::Failed("Error: x".into())
         );
+    }
+
+    #[test]
+    fn write_outcome_needs_exactly_one_update() {
+        let o = write_outcome("   11 image files updated\n", "", &job_at(0, None));
+        assert!(matches!(o, Outcome::Failed(_)), "{o:?}");
+    }
+
+    #[test]
+    fn failed_condition_means_already_has_gps() {
+        let out = "    0 image files updated\n    1 files failed condition\n";
+        assert_eq!(write_outcome(out, "", &job_at(0, None)), Outcome::AlreadyHasGps);
+    }
+
+    #[test]
+    fn write_args_guard_existing_gps_unless_replacing() {
+        let args = strings(write_args(&job_at(0, None), &opts()));
+        let i = args.iter().position(|a| a == "-if").expect("guard when Replace is off");
+        assert_eq!(args[i + 1], "not defined $GPS:GPSLatitude");
+        let replace = Options { replace_existing_gps: true, ..opts() };
+        assert!(!strings(write_args(&job_at(0, None), &replace)).contains(&"-if".to_string()));
     }
 
     #[test]

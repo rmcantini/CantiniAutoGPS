@@ -55,7 +55,7 @@ fn exec(tool: &ExifTool, slot: &mut Option<Session>, args: &[OsString]) -> std::
         *slot = Some(tool.session()?);
     }
     let result = slot.as_mut().expect("session just started").exec(args);
-    if result.is_err() {
+    if matches!(&result, Err(e) if e.kind() != std::io::ErrorKind::InvalidInput) {
         *slot = None;
     }
     result
@@ -103,6 +103,7 @@ pub fn tag(
     run_pool(jobs, tool_workers(), cancel, || None, |session, job| {
         let outcome = match exec(tool, session, &write_args(job, opts)) {
             Ok(r) => write_outcome(&r.stdout, &r.stderr, job),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Outcome::Failed(e.to_string()),
             Err(e) => Outcome::Failed(format!("ExifTool stopped: {e}")),
         };
         on_each(job.index, outcome);
@@ -230,6 +231,48 @@ mod tests {
         for p in &paths {
             assert_eq!(read_tag(p, "-DateTimeOriginal"), "2024:05:01 12:01:00", "{}", p.display());
         }
+    }
+
+    #[test]
+    fn newline_in_path_fails_alone_and_touches_nothing_else() {
+        let paths = photos();
+        let dir = paths[0].parent().unwrap().to_path_buf();
+        let odd = dir.join("\nevil.tif");
+        std::fs::copy(&paths[0], &odd).unwrap();
+        let mut job = jobs(&paths[..1]).remove(0);
+        job.path = odd;
+        let results = Mutex::new(Vec::new());
+        tag(&tool(), &[job], &opts(), &AtomicBool::new(false), |i, o| results.lock().unwrap().push((i, o)));
+        let results = results.into_inner().unwrap();
+        assert!(matches!(&results[0].1, Outcome::Failed(m) if m.contains("line break")), "{results:?}");
+        for p in &paths {
+            assert_eq!(read_tag(p, "-GPSLatitude"), "", "{} was written", p.display());
+        }
+    }
+
+    #[test]
+    fn second_run_leaves_tagged_photos_alone() {
+        let paths = photos();
+        let first = jobs(&paths[..3]);
+        tag(&tool(), &first, &opts(), &AtomicBool::new(false), |_, _| {});
+        let mut moved = first.clone();
+        for j in &mut moved {
+            j.point.lat = 10.0;
+        }
+        let results = Mutex::new(Vec::new());
+        tag(&tool(), &moved, &opts(), &AtomicBool::new(false), |i, o| results.lock().unwrap().push((i, o)));
+        assert!(results.into_inner().unwrap().iter().all(|(_, o)| *o == Outcome::AlreadyHasGps));
+        let lat: f64 = read_tag(&paths[0], "-GPSLatitude").parse().unwrap();
+        assert!((lat - first[0].point.lat).abs() < 1e-6, "{lat}");
+    }
+
+    #[test]
+    fn scan_falls_back_when_gps_block_is_out_of_reach() {
+        let p = crate::exif_read::tests::far_gps_file();
+        let seen = Mutex::new(Vec::new());
+        scan(Some(&tool()), std::slice::from_ref(&p), &AtomicBool::new(false), |i| seen.lock().unwrap().push(i));
+        let seen = seen.into_inner().unwrap();
+        assert!(seen[0].has_gps && seen[0].local_time.is_some(), "{seen:?}");
     }
 
     #[test]
