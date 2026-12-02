@@ -1,6 +1,7 @@
 // Release builds on Windows are GUI programs: no console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod exif_read;
 mod exiftool;
 mod tagger;
 #[cfg(test)]
