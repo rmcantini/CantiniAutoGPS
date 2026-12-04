@@ -1,8 +1,10 @@
-//! Everything that talks to ExifTool or interprets its output. No UI code lives here.
+//! Tagging rules: which photos to tag, what to write, and how to read ExifTool's answers.
+//! No UI code lives here.
 
+use crate::track::{Placement, Point, Track};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 pub const PHOTO_EXTS: &[&str] = &[
     "dng", "jpg", "jpeg", "tif", "tiff", "heic", "cr2", "cr3", "arw", "nef", "orf", "raf", "rw2",
@@ -40,137 +42,6 @@ pub fn expand_dirs(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-/// A way of launching ExifTool: either an installed binary, or the copy bundled with the app,
-/// which is a Perl script run by the system Perl.
-#[derive(Clone, Debug)]
-pub struct ExifTool {
-    program: PathBuf,
-    script: Option<PathBuf>,
-}
-
-impl ExifTool {
-    pub fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.program);
-        if let Some(script) = &self.script {
-            cmd.arg(script);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: don't flash a console
-        }
-        cmd
-    }
-
-    /// Runs ExifTool with `args` and waits for it to finish.
-    ///
-    /// On Windows the arguments go through a UTF-8 argfile (`-@`), which is ExifTool's
-    /// recommended way to pass non-ASCII file names there. It also avoids the command-line
-    /// length limit when many photos are given at once.
-    pub fn run(&self, args: &[OsString]) -> std::io::Result<Output> {
-        #[cfg(windows)]
-        {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let file = std::env::temp_dir().join(format!(
-                "cantini-args-{}-{}.txt",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::write(&file, argfile_contents(args))?;
-            let out = self
-                .command()
-                .args(["-charset", "filename=utf8", "-@"])
-                .arg(&file)
-                .output();
-            let _ = std::fs::remove_file(&file);
-            out
-        }
-        #[cfg(not(windows))]
-        {
-            self.command().args(args).output()
-        }
-    }
-
-    pub fn describe(&self) -> String {
-        match &self.script {
-            Some(script) => format!("bundled ExifTool ({})", script.display()),
-            None => format!("ExifTool at {}", self.program.display()),
-        }
-    }
-
-    fn works(&self) -> bool {
-        self.command()
-            .arg("-ver")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-}
-
-/// One argument per line, as `-@` expects.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn argfile_contents(args: &[OsString]) -> String {
-    let mut out = String::new();
-    for a in args {
-        out.push_str(&a.to_string_lossy());
-        out.push('\n');
-    }
-    out
-}
-
-/// Folder holding the bundled `exiftool` script and its `lib/`.
-fn bundled_script() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    [
-        exe_dir.join("../Resources/vendor/exiftool"), // inside a macOS .app (cargo-bundle layout)
-        exe_dir.join("../Resources/exiftool"),
-        exe_dir.join("exiftool"),              // next to the binary
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/exiftool"), // development builds
-    ]
-    .into_iter()
-    .map(|dir| dir.join("exiftool"))
-    .find(|script| script.is_file())
-}
-
-/// Prefers the bundled ExifTool so behaviour doesn't depend on what the user has installed,
-/// and falls back to an installed one.
-pub fn find_exiftool() -> Option<ExifTool> {
-    // Windows build: exiftool.exe (with its exiftool_files folder) sits next to our own exe.
-    if cfg!(windows) {
-        if let Some(exe) = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("exiftool.exe")))
-            .filter(|p| p.is_file())
-        {
-            let tool = ExifTool { program: exe, script: None };
-            if tool.works() {
-                return Some(tool);
-            }
-        }
-    }
-    if let Some(script) = bundled_script() {
-        for perl in ["/usr/bin/perl", "perl"] {
-            let tool = ExifTool { program: perl.into(), script: Some(script.clone()) };
-            if tool.works() {
-                return Some(tool);
-            }
-        }
-    }
-    let installed = [
-        "/opt/homebrew/bin/exiftool",
-        "/usr/local/bin/exiftool",
-        "/usr/bin/exiftool",
-        r"C:\Windows\exiftool.exe",
-        r"C:\Program Files\exiftool\exiftool.exe",
-        if cfg!(windows) { "exiftool.exe" } else { "exiftool" },
-    ];
-    installed
-        .into_iter()
-        .map(|p| ExifTool { program: p.into(), script: None })
-        .find(ExifTool::works)
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     /// Camera clock offset from UTC, e.g. "-03:00".
@@ -179,47 +50,110 @@ pub struct Options {
     pub drift_secs: i64,
     pub keep_backup: bool,
     pub replace_existing_gps: bool,
-}
-
-pub fn build_args(gpx: &[PathBuf], opts: &Options, photo: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> = Vec::new();
-    for g in gpx {
-        args.push("-geotag".into());
-        args.push(g.into());
-    }
-    args.push(format!("-geotime<${{DateTimeOriginal}}{}", opts.tz).into());
-    if opts.drift_secs != 0 {
-        args.push(format!("-geosync={:+}", opts.drift_secs).into());
-    }
-    if !opts.replace_existing_gps {
-        args.push("-if".into());
-        args.push("not $GPSLatitude".into());
-    }
-    if !opts.keep_backup {
-        args.push("-overwrite_original".into());
-    }
-    args.push(photo.into());
-    args
+    /// Photos without an exact match use the nearest track point within this many seconds.
+    pub snap_secs: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
     Tagged,
+    /// Tagged with the nearest track point, `off_secs` away from the photo's time.
+    Approximate { off_secs: i64 },
     AlreadyHasGps,
+    NoCaptureTime,
     NoMatch(String),
     Failed(String),
 }
 
-pub fn classify(stdout: &str, stderr: &str, success: bool) -> Outcome {
-    let all = format!("{stdout}\n{stderr}");
-    if all.contains("1 image files updated") {
-        Outcome::Tagged
-    } else if all.contains("failed condition") {
-        Outcome::AlreadyHasGps
-    } else if !success {
-        Outcome::Failed(first_line(&all))
+/// One photo that will be written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TagJob {
+    /// Position in the photo list the job was planned from.
+    pub index: usize,
+    pub path: PathBuf,
+    /// The photo's time in UTC (seconds since epoch).
+    pub utc: i64,
+    pub point: Point,
+    /// `Some(off_secs)` when snapped to the nearest point.
+    pub approximate: Option<i64>,
+}
+
+/// Splits photos into jobs for ExifTool and outcomes that are settled without it.
+pub fn plan(photos: &[PhotoInfo], track: &Track, opts: &Options) -> (Vec<TagJob>, Vec<(usize, Outcome)>) {
+    let tz = parse_offset(&opts.tz).unwrap_or(0);
+    let mut jobs = Vec::new();
+    let mut settled = Vec::new();
+    for (index, photo) in photos.iter().enumerate() {
+        let Some(local) = photo.local_time else {
+            settled.push((index, Outcome::NoCaptureTime));
+            continue;
+        };
+        if photo.has_gps && !opts.replace_existing_gps {
+            settled.push((index, Outcome::AlreadyHasGps));
+            continue;
+        }
+        let utc = local - tz + opts.drift_secs;
+        let (point, approximate) = match track.locate(utc, opts.snap_secs) {
+            Placement::Exact(p) => (p, None),
+            Placement::Approximate { point, off_secs } => (point, Some(off_secs)),
+            Placement::NoMatch => {
+                let why = if opts.snap_secs > 0 {
+                    format!("No track point within {}", human_duration(opts.snap_secs))
+                } else {
+                    "No track point at this time".to_string()
+                };
+                settled.push((index, Outcome::NoMatch(why)));
+                continue;
+            }
+        };
+        jobs.push(TagJob { index, path: photo.path.clone(), utc, point, approximate });
+    }
+    (jobs, settled)
+}
+
+/// ExifTool arguments that write `job`'s position.
+pub fn write_args(job: &TagJob, opts: &Options) -> Vec<OsString> {
+    let p = job.point;
+    let (y, mo, d, h, mi, sec) = civil(job.utc);
+    let mut args: Vec<String> = vec![
+        format!("-GPSLatitude={:.7}", p.lat.abs()),
+        format!("-GPSLatitudeRef={}", if p.lat < 0.0 { "S" } else { "N" }),
+        format!("-GPSLongitude={:.7}", p.lon.abs()),
+        format!("-GPSLongitudeRef={}", if p.lon < 0.0 { "W" } else { "E" }),
+    ];
+    if let Some(ele) = p.ele {
+        args.push(format!("-GPSAltitude={:.1}", ele.abs()));
+        args.push(format!("-GPSAltitudeRef#={}", u8::from(ele < 0.0)));
+    }
+    args.push(format!("-GPSDateStamp={y:04}:{mo:02}:{d:02}"));
+    args.push(format!("-GPSTimeStamp={h:02}:{mi:02}:{sec:02}"));
+    if !opts.replace_existing_gps {
+        // The scan already skipped these; checking again while writing also covers files
+        // tagged earlier in this session or changed since they were read.
+        args.push("-if".into());
+        args.push("not defined $GPS:GPSLatitude".into());
+    }
+    if !opts.keep_backup {
+        args.push("-overwrite_original".into());
+    }
+    let mut args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    args.push(job.path.clone().into());
+    args
+}
+
+pub fn write_outcome(stdout: &str, stderr: &str, job: &TagJob) -> Outcome {
+    let summary = |text: &str| stdout.lines().any(|l| l.trim() == text);
+    if summary("1 files failed condition") {
+        return Outcome::AlreadyHasGps;
+    }
+    if summary("1 image files updated") {
+        match job.approximate {
+            Some(off_secs) => Outcome::Approximate { off_secs },
+            None => Outcome::Tagged,
+        }
     } else {
-        Outcome::NoMatch(first_line(stderr))
+        let msg = first_line(stderr);
+        Outcome::Failed(if msg.is_empty() { first_line(stdout) } else { msg })
     }
 }
 
@@ -231,16 +165,13 @@ fn first_line(s: &str) -> String {
         .to_string()
 }
 
-/// Tags one photo.
-pub fn tag_one(exiftool: &ExifTool, gpx: &[PathBuf], opts: &Options, photo: &Path) -> Outcome {
-    match exiftool.run(&build_args(gpx, opts, photo)) {
-        Ok(o) => classify(
-            &String::from_utf8_lossy(&o.stdout),
-            &String::from_utf8_lossy(&o.stderr),
-            o.status.success(),
-        ),
-        Err(e) => Outcome::Failed(format!("Could not run ExifTool: {e}")),
-    }
+/// Photo files from `incoming` that are not in `known`, each once, in order.
+pub fn new_paths(known: &HashSet<PathBuf>, incoming: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    incoming
+        .into_iter()
+        .filter(|p| is_photo(p) && !known.contains(p) && seen.insert(p.clone()))
+        .collect()
 }
 
 // ---------------------------------------------------------------- scanning
@@ -253,20 +184,6 @@ pub struct PhotoInfo {
     /// `OffsetTimeOriginal`, e.g. "-03:00".
     pub offset: Option<String>,
     pub has_gps: bool,
-}
-
-/// Reads capture time, time zone offset and existing GPS for each photo in one ExifTool call.
-pub fn scan(exiftool: &ExifTool, paths: &[PathBuf]) -> Vec<PhotoInfo> {
-    let mut args: Vec<OsString> = ["-T", "-f", "-DateTimeOriginal", "-OffsetTimeOriginal", "-GPSLatitude"]
-        .iter()
-        .map(OsString::from)
-        .collect();
-    args.extend(paths.iter().map(OsString::from));
-    let out = exiftool.run(&args);
-    match out {
-        Ok(o) => parse_scan_output(paths, &String::from_utf8_lossy(&o.stdout)),
-        Err(_) => paths.iter().map(|p| PhotoInfo { path: p.clone(), ..Default::default() }).collect(),
-    }
 }
 
 pub fn parse_scan_output(paths: &[PathBuf], out: &str) -> Vec<PhotoInfo> {
@@ -342,30 +259,25 @@ pub fn parse_iso_datetime(s: &str) -> Option<i64> {
     Some(base - off)
 }
 
-/// First and last `<time>` value in a GPX file (UTC epoch seconds).
-pub fn gpx_range(path: &Path) -> Option<(i64, i64)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    gpx_range_from_text(&text)
-}
-
-pub fn gpx_range_from_text(text: &str) -> Option<(i64, i64)> {
-    let mut range: Option<(i64, i64)> = None;
-    let mut rest = text;
-    while let Some(i) = rest.find("<time>") {
-        rest = &rest[i + 6..];
-        let end = rest.find("</time>")?;
-        if let Some(t) = parse_iso_datetime(&rest[..end]) {
-            range = Some(match range {
-                Some((lo, hi)) => (lo.min(t), hi.max(t)),
-                None => (t, t),
-            });
-        }
-        rest = &rest[end..];
+/// "45 s", "15 min", "2 h", "1 h 30 min".
+pub fn human_duration(secs: i64) -> String {
+    let secs = secs.abs();
+    let (h, m) = (secs / 3600, (secs % 3600) / 60);
+    match (h, m) {
+        (0, 0) => format!("{secs} s"),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
     }
-    range
 }
 
 pub fn format_epoch(t: i64) -> String {
+    let (y, m, d, h, mi, _) = civil(t);
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}")
+}
+
+/// (year, month, day, hour, minute, second) for epoch seconds.
+fn civil(t: i64) -> (i64, i64, i64, i64, i64, i64) {
     let days = t.div_euclid(86400);
     let secs = t.rem_euclid(86400);
     // civil_from_days
@@ -378,7 +290,7 @@ pub fn format_epoch(t: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+    (y, m, d, secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
 #[cfg(test)]
@@ -402,62 +314,160 @@ mod tests {
     }
 
     #[test]
-    fn argfile_has_one_argument_per_line() {
-        let args: Vec<OsString> = vec!["-if".into(), "not $GPSLatitude".into(), "São Paulo/foto.dng".into()];
-        assert_eq!(argfile_contents(&args), "-if\nnot $GPSLatitude\nSão Paulo/foto.dng\n");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bundled_exiftool_is_found_and_runs() {
-        let script = bundled_script().expect("vendor/exiftool/exiftool should exist");
-        let tool = ExifTool { program: "/usr/bin/perl".into(), script: Some(script) };
-        assert!(tool.works());
-    }
-
-    #[test]
     fn offsets() {
         assert_eq!(parse_offset("-03:00"), Some(-10800));
         assert_eq!(parse_offset("+05:30"), Some(19800));
         assert_eq!(parse_offset("UTC"), None);
     }
 
-    #[test]
-    fn gpx_range_finds_min_and_max() {
-        let gpx = "<trkpt><time>2024-05-01T10:00:00Z</time></trkpt>\
-                   <trkpt><time>2024-05-01T12:00:00Z</time></trkpt>\
-                   <trkpt><time>2024-05-01T11:00:00Z</time></trkpt>";
-        let (lo, hi) = gpx_range_from_text(gpx).unwrap();
-        assert_eq!(hi - lo, 7200);
+    // ---- planning and writing
+
+    /// Track at 2024-05-01 12:00–12:02 UTC near São Paulo.
+    fn track() -> Track {
+        crate::track::parse_gpx(
+            r#"<trkpt lat="-23.5" lon="-46.6"><ele>-5</ele><time>2024-05-01T12:00:00Z</time></trkpt>
+               <trkpt lat="-23.5" lon="-46.6"><ele>-5</ele><time>2024-05-01T12:02:00Z</time></trkpt>"#,
+        )
     }
 
-    #[test]
-    fn args_respect_options() {
-        let opts = Options {
-            tz: "-03:00".into(),
-            drift_secs: 30,
+    fn opts() -> Options {
+        Options {
+            tz: "+00:00".into(),
+            drift_secs: 0,
             keep_backup: true,
             replace_existing_gps: false,
-        };
-        let args: Vec<String> = build_args(&["a.gpx".into()], &opts, Path::new("p.dng"))
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(args.contains(&"-geosync=+30".to_string()));
-        assert!(args.contains(&"not $GPSLatitude".to_string()));
-        assert!(!args.contains(&"-overwrite_original".to_string()));
-        assert!(args.contains(&"-geotime<${DateTimeOriginal}-03:00".to_string()));
+            snap_secs: 7200,
+        }
+    }
+
+    fn photo(time: Option<&str>, has_gps: bool) -> PhotoInfo {
+        PhotoInfo {
+            path: PathBuf::from("p.dng"),
+            local_time: time.and_then(parse_exif_datetime),
+            offset: None,
+            has_gps,
+        }
+    }
+
+    fn job_at(utc: i64, approximate: Option<i64>) -> TagJob {
+        TagJob {
+            index: 0,
+            path: "p.dng".into(),
+            utc,
+            point: crate::track::Point { t: utc, lat: -23.5, lon: -46.6, ele: Some(-5.0) },
+            approximate,
+        }
+    }
+
+    fn strings(args: Vec<OsString>) -> Vec<String> {
+        args.into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
     #[test]
-    fn classifies_exiftool_output() {
-        assert_eq!(classify("    1 image files updated", "", true), Outcome::Tagged);
+    fn plan_settles_without_exiftool() {
+        let photos = [
+            photo(None, false),
+            photo(Some("2024:05:01 12:01:00"), true),
+            photo(Some("2024:05:03 12:00:00"), false),
+            photo(Some("2024:05:01 12:01:00"), false),
+        ];
+        let (jobs, settled) = plan(&photos, &track(), &opts());
+        assert_eq!(settled[0], (0, Outcome::NoCaptureTime));
+        assert_eq!(settled[1], (1, Outcome::AlreadyHasGps));
+        assert!(matches!(settled[2], (2, Outcome::NoMatch(_))));
+        assert_eq!(settled.len(), 3);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!((jobs[0].index, jobs[0].approximate), (3, None));
+    }
+
+    #[test]
+    fn plan_replaces_gps_when_asked() {
+        let o = Options { replace_existing_gps: true, ..opts() };
+        let (jobs, settled) = plan(&[photo(Some("2024:05:01 12:01:00"), true)], &track(), &o);
+        assert_eq!((jobs.len(), settled.len()), (1, 0));
+    }
+
+    #[test]
+    fn plan_applies_tz_and_drift() {
+        let o = Options { tz: "-03:00".into(), drift_secs: 30, ..opts() };
+        let p = photo(Some("2024:05:01 09:01:00"), false);
+        let (jobs, _) = plan(std::slice::from_ref(&p), &track(), &o);
+        assert_eq!(jobs[0].utc, p.local_time.unwrap() + 10800 + 30);
+    }
+
+    #[test]
+    fn plan_marks_snapped_photos() {
+        let (jobs, _) = plan(&[photo(Some("2024:05:01 12:30:00"), false)], &track(), &opts());
+        assert_eq!(jobs[0].approximate, Some(28 * 60));
+    }
+
+    #[test]
+    fn write_args_southwest_with_altitude() {
+        let utc = parse_exif_datetime("2024:05:01 12:01:02").unwrap();
+        let args = strings(write_args(&job_at(utc, None), &opts()));
+        for a in [
+            "-GPSLatitude=23.5000000",
+            "-GPSLatitudeRef=S",
+            "-GPSLongitude=46.6000000",
+            "-GPSLongitudeRef=W",
+            "-GPSAltitude=5.0",
+            "-GPSAltitudeRef#=1",
+            "-GPSDateStamp=2024:05:01",
+            "-GPSTimeStamp=12:01:02",
+        ] {
+            assert!(args.contains(&a.to_string()), "missing {a} in {args:?}");
+        }
+        assert!(!args.contains(&"-overwrite_original".to_string()));
+        assert_eq!(args.last().unwrap(), "p.dng");
+        let no_backup = Options { keep_backup: false, ..opts() };
+        assert!(strings(write_args(&job_at(utc, None), &no_backup)).contains(&"-overwrite_original".into()));
+    }
+
+    #[test]
+    fn write_outcome_marks_approximate() {
+        let updated = "    1 image files updated\n";
+        assert_eq!(write_outcome(updated, "", &job_at(0, Some(940))), Outcome::Approximate { off_secs: 940 });
+        assert_eq!(write_outcome(updated, "", &job_at(0, None)), Outcome::Tagged);
         assert_eq!(
-            classify("    0 image files updated\n    1 files failed condition", "", true),
-            Outcome::AlreadyHasGps
+            write_outcome("    0 image files updated\n", "Error: x\n", &job_at(0, None)),
+            Outcome::Failed("Error: x".into())
         );
-        assert!(matches!(classify("0 image files updated", "Warning: x", true), Outcome::NoMatch(_)));
-        assert!(matches!(classify("", "Error: File not found", false), Outcome::Failed(_)));
+    }
+
+    #[test]
+    fn write_outcome_needs_exactly_one_update() {
+        let o = write_outcome("   11 image files updated\n", "", &job_at(0, None));
+        assert!(matches!(o, Outcome::Failed(_)), "{o:?}");
+    }
+
+    #[test]
+    fn failed_condition_means_already_has_gps() {
+        let out = "    0 image files updated\n    1 files failed condition\n";
+        assert_eq!(write_outcome(out, "", &job_at(0, None)), Outcome::AlreadyHasGps);
+    }
+
+    #[test]
+    fn write_args_guard_existing_gps_unless_replacing() {
+        let args = strings(write_args(&job_at(0, None), &opts()));
+        let i = args.iter().position(|a| a == "-if").expect("guard when Replace is off");
+        assert_eq!(args[i + 1], "not defined $GPS:GPSLatitude");
+        let replace = Options { replace_existing_gps: true, ..opts() };
+        assert!(!strings(write_args(&job_at(0, None), &replace)).contains(&"-if".to_string()));
+    }
+
+    #[test]
+    fn new_paths_skips_known_and_repeated() {
+        let known: HashSet<PathBuf> = [PathBuf::from("a.dng")].into();
+        let incoming = ["a.dng", "b.dng", "b.dng", "c.gpx", "d.txt"].map(PathBuf::from).to_vec();
+        assert_eq!(new_paths(&known, incoming), vec![PathBuf::from("b.dng")]);
+    }
+
+    #[test]
+    fn human_durations() {
+        assert_eq!(human_duration(45), "45 s");
+        assert_eq!(human_duration(15 * 60 + 20), "15 min");
+        assert_eq!(human_duration(7200), "2 h");
+        assert_eq!(human_duration(5400), "1 h 30 min");
     }
 
     #[test]
