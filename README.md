@@ -107,10 +107,10 @@ CantiniAutoGPS reads each photo's capture time straight from the file (asking [E
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-    <img src="docs/screenshot-light.png" alt="The CantiniAutoGPS window: sections for photos, GPS tracks, and time and options, with a Tag Photos button" width="800">
+    <img src="docs/screenshot-light.png" alt="The CantiniAutoGPS window after tagging: a photo list with Tagged and Approximate results and filters, the loaded GPS track, time and options, and a summary next to the Tag Photos button" width="800">
   </picture>
   <br>
-  <sub>The main window. It follows your system's light or dark appearance.</sub>
+  <sub>The main window after tagging 21 sample photos: filter by result, and review the approximate ones. It follows your system's light or dark appearance.</sub>
 </p>
 
 <br>
